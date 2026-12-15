@@ -16,7 +16,9 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  MathUtils,
   Matrix4,
+  MOUSE,
   PerspectiveCamera,
   Quaternion,
   RingGeometry,
@@ -41,7 +43,16 @@ const ATT_RATE = 14;
 // CG height above the surface when the airframe lies on its side (body radius plus a little)
 const LYING_CLEARANCE = 0.08;
 const NOSE_AXIS = new Vector3(0, 0, -1);
-const PAD_CAM_POS =new Vector3(12, 3, 12);
+const PAD_CAM_X = 0;
+const PAD_CAM_Z = 12;
+const PAD_EYE_HEIGHT = 1.7;
+const PAD_PITCH_MIN = MathUtils.degToRad(-2);
+const PAD_PITCH_MAX = MathUtils.degToRad(88);
+const PAD_LOOK_RATE = 0.005;
+const TOPDOWN_MIN_DIST = 5;
+const TOPDOWN_MAX_DIST = 3000;
+const ORBIT_BUTTONS = { LEFT: MOUSE.ROTATE, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.PAN };
+const MAP_BUTTONS = { LEFT: MOUSE.PAN, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.PAN };
 // A few centimetres south of straight overhead: OrbitControls can't sit exactly on the pole, and this keeps North (-Z) up on screen.
 const TOPDOWN_OFFSET = new Vector3(0, 60, 0.06);
 const CG_LOOK_OFFSET = new Vector3(0, 0.8, 0);
@@ -83,6 +94,9 @@ export class FlightScene {
   private rafId = 0;
   private lastTime = 0;
   private disposed = false;
+  private padYaw = 0;
+  private padPitch = 0;
+  private lookDrag: { id: number; x: number; y: number } | null = null;
 
   constructor(
     private readonly container: HTMLElement,
@@ -108,6 +122,12 @@ export class FlightScene {
     this.controls.target.set(0, 0.8, 0);
     this.controls.minDistance = 0.5;
     this.controls.maxDistance = 5000;
+
+    const dom = this.renderer.domElement;
+    dom.addEventListener("pointerdown", this.onLookDown);
+    dom.addEventListener("pointermove", this.onLookMove);
+    dom.addEventListener("pointerup", this.onLookEnd);
+    dom.addEventListener("pointercancel", this.onLookEnd);
 
     this.buildEnvironment();
 
@@ -206,30 +226,44 @@ export class FlightScene {
     // tighter near plane only on the pod camera so far-field depth precision stays intact elsewhere
     this.camera.near = mode === "onboard" ? ONBOARD_NEAR_PLANE : NEAR_PLANE;
     this.camera.updateProjectionMatrix();
-    this.controls.enabled = mode !== "onboard";
+    this.lookDrag = null;
+    this.controls.enabled = mode === "chase" || mode === "topdown";
     // Chase re-centres the target on the rocket every frame, so a pan would only fight it and jitter.
-    this.controls.enablePan = mode === "pad" || mode === "topdown";
+    this.controls.enablePan = mode === "topdown";
+    this.controls.enableRotate = mode !== "topdown";
+    this.controls.screenSpacePanning = mode === "topdown";
+    this.controls.mouseButtons = mode === "topdown" ? MAP_BUTTONS : ORBIT_BUTTONS;
+    this.controls.minDistance = mode === "topdown" ? TOPDOWN_MIN_DIST : 0.5;
+    this.controls.maxDistance = mode === "topdown" ? TOPDOWN_MAX_DIST : 5000;
     switch (mode) {
       case "chase":
         this.controls.target.copy(this.rocket.position).add(CG_LOOK_OFFSET);
         this.camera.position.copy(this.controls.target).add(this.chaseOffset);
         break;
       case "pad":
-        this.controls.target.copy(this.rocket.position);
-        this.camera.position.copy(PAD_CAM_POS);
+        this.pinPadCamera();
+        this.tmpVec.copy(this.rocket.position).sub(this.camera.position);
+        this.padYaw = Math.atan2(-this.tmpVec.x, -this.tmpVec.z);
+        this.padPitch = Math.atan2(this.tmpVec.y, Math.hypot(this.tmpVec.x, this.tmpVec.z));
+        this.applyPadLook();
         break;
       case "topdown":
         this.controls.target.copy(this.rocket.position);
         this.camera.position.copy(this.rocket.position).add(TOPDOWN_OFFSET);
         break;
     }
-    if (mode !== "onboard") this.controls.update();
+    if (mode === "chase" || mode === "topdown") this.controls.update();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    const dom = this.renderer.domElement;
+    dom.removeEventListener("pointerdown", this.onLookDown);
+    dom.removeEventListener("pointermove", this.onLookMove);
+    dom.removeEventListener("pointerup", this.onLookEnd);
+    dom.removeEventListener("pointercancel", this.onLookEnd);
     this.resizeObserver.disconnect();
     this.controls.dispose();
     this.trail.dispose();
@@ -307,8 +341,11 @@ export class FlightScene {
         this.controls.update();
         break;
       }
-      // free-look: the pose is set once on entering the mode and the controls own it from then on
+      // tripod: only the position is pinned here, rotation belongs to the drag handlers
       case "pad":
+        this.pinPadCamera();
+        break;
+      // map view: pan and zoom only, controls own the pose
       case "topdown":
         this.controls.update();
         break;
@@ -318,6 +355,36 @@ export class FlightScene {
         break;
     }
   }
+
+  private pinPadCamera(): void {
+    const ground = this.getGroundHeight(PAD_CAM_X, PAD_CAM_Z);
+    this.camera.position.set(PAD_CAM_X, ground + PAD_EYE_HEIGHT, PAD_CAM_Z);
+  }
+
+  private applyPadLook(): void {
+    this.padPitch = MathUtils.clamp(this.padPitch, PAD_PITCH_MIN, PAD_PITCH_MAX);
+    this.camera.rotation.set(this.padPitch, this.padYaw, 0, "YXZ");
+  }
+
+  private readonly onLookDown = (e: PointerEvent): void => {
+    if (this.mode !== "pad" || this.lookDrag) return;
+    this.lookDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+  };
+
+  private readonly onLookMove = (e: PointerEvent): void => {
+    const d = this.lookDrag;
+    if (this.mode !== "pad" || !d || d.id !== e.pointerId) return;
+    this.padYaw -= (e.clientX - d.x) * PAD_LOOK_RATE;
+    this.padPitch -= (e.clientY - d.y) * PAD_LOOK_RATE;
+    d.x = e.clientX;
+    d.y = e.clientY;
+    this.applyPadLook();
+  };
+
+  private readonly onLookEnd = (e: PointerEvent): void => {
+    if (this.lookDrag?.id === e.pointerId) this.lookDrag = null;
+  };
 
   private resize(): void {
     const w = Math.max(1, this.container.clientWidth);
